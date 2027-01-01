@@ -12,12 +12,23 @@ from homeassistant.exceptions import ConfigEntryNotReady
 from homeassistant.helpers import device_registry as dr
 
 from .api import PolyconnectError
-from .const import DOMAIN, PLATFORMS, LOGGER
+from .bridge_discovery import async_detect_addon, is_legacy_addon_url
+from .const import CONF_BRIDGE_URL, DOMAIN, PLATFORMS, LOGGER
 from .coordinator import PolyconnectCoordinator
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up Polyconnect from a config entry (called on HA startup or manual add)."""
+    # Migrate legacy container IPs in place. Keep the config entry's unique ID
+    # and entry ID unchanged so the existing entities and devices survive.
+    saved_url = entry.data[CONF_BRIDGE_URL]
+    if is_legacy_addon_url(saved_url):
+        bridge = await async_detect_addon(saved_url)
+        if bridge and bridge.urls[0] != saved_url:
+            hass.config_entries.async_update_entry(
+                entry, data={**entry.data, CONF_BRIDGE_URL: bridge.urls[0]}
+            )
+
     coordinator = PolyconnectCoordinator(hass, entry)
 
     # Discover the heat-pump list FIRST so the platform setup callbacks can
