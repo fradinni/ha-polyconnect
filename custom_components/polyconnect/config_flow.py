@@ -9,6 +9,7 @@ from homeassistant.helpers.selector import (
     NumberSelector, NumberSelectorConfig,
 )
 
+from .bridge_discovery import async_detect_addon
 from .const import (
     CONF_BRIDGE_URL,
     CONF_LANGUAGE,
@@ -21,59 +22,13 @@ from .const import (
     resolve_language,
 )
 
-ADDON_SLUG_SUFFIX = "polyconnect_bridge"
 ADDON_DEFAULT_URL = "http://homeassistant.local:8765"
 
 
 async def _detect_addon_url(hass: HomeAssistant) -> str | None:
-    """Return the bridge add-on URL if it is installed and running.
-
-    Uses the Supervisor REST API (only available on HA OS / Supervised).
-    Returns the direct container IP URL (more reliable than ingress).
-    """
-    try:
-        import os
-        import aiohttp
-        supervisor_token = os.environ.get("SUPERVISOR_TOKEN", "")
-        if not supervisor_token:
-            return None
-        headers = {"Authorization": f"Bearer {supervisor_token}"}
-        timeout = aiohttp.ClientTimeout(total=5)
-        async with aiohttp.ClientSession() as s:
-            async with s.get(
-                "http://supervisor/addons",
-                headers=headers,
-                timeout=timeout,
-            ) as list_r:
-                if list_r.status != 200:
-                    return None
-                list_data = await list_r.json()
-                addons = list_data.get("data", {}).get("addons", [])
-                slug = next(
-                    (a["slug"] for a in addons if a.get("slug", "").endswith(ADDON_SLUG_SUFFIX)),
-                    None,
-                )
-                if not slug:
-                    LOGGER.debug("Polyconnect Bridge add-on not found in installed add-ons")
-                    return None
-
-            async with s.get(
-                f"http://supervisor/addons/{slug}/info",
-                headers=headers,
-                timeout=timeout,
-            ) as info_r:
-                if info_r.status == 200:
-                    info = await info_r.json()
-                    data = info.get("data", {})
-                    if data.get("state") == "started":
-                        ip = data.get("ip_address", "")
-                        if ip:
-                            url = f"http://{ip}:8765"
-                            LOGGER.debug("Auto-detected add-on URL: %s (slug=%s)", url, slug)
-                            return url
-    except Exception as e:
-        LOGGER.debug("Could not detect add-on URL: %s", e)
-    return None
+    """Return the stable hostname of the running bridge if available."""
+    bridge = await async_detect_addon()
+    return bridge.urls[0] if bridge else None
 
 
 class PolyconnectConfigFlow(ConfigFlow, domain=DOMAIN):
@@ -107,6 +62,11 @@ class PolyconnectConfigFlow(ConfigFlow, domain=DOMAIN):
                 await api.close()
 
             if not errors:
+                if any(
+                    entry.data.get(CONF_BRIDGE_URL) == url
+                    for entry in self._async_current_entries()
+                ):
+                    return self.async_abort(reason="already_configured")
                 await self.async_set_unique_id(url)
                 self._abort_if_unique_id_configured()
                 return self.async_create_entry(

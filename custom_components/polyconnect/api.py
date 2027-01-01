@@ -12,6 +12,7 @@ from __future__ import annotations
 from typing import Any
 import aiohttp
 from homeassistant.exceptions import HomeAssistantError
+from .bridge_discovery import async_detect_addon, is_addon_url
 from .const import LOGGER
 
 
@@ -21,6 +22,10 @@ class PolyconnectError(HomeAssistantError):
     Subclasses HomeAssistantError so failures raised from entity service calls
     surface to the user instead of appearing as an unexpected traceback.
     """
+
+
+class BridgeConnectionError(PolyconnectError):
+    """The local bridge could not be reached at its configured address."""
 
 
 class AuthExpiredError(PolyconnectError):
@@ -54,6 +59,9 @@ class PolyconnectAPI:
 
     def __init__(self, bridge_url: str) -> None:
         self._bridge_url = bridge_url.rstrip("/")
+        # Keep the original URL as the discovery identity even if a read
+        # temporarily falls back to the current container IP.
+        self._configured_url = self._bridge_url
         self._session: aiohttp.ClientSession | None = None
 
     async def _session_(self) -> aiohttp.ClientSession:
@@ -67,9 +75,11 @@ class PolyconnectAPI:
         path: str,
         json_body: dict | None = None,
         timeout: aiohttp.ClientTimeout | None = None,
+        bridge_url: str | None = None,
     ) -> dict[str, Any]:
         s = await self._session_()
-        url = f"{self._bridge_url}{path}"
+        target = bridge_url or self._bridge_url
+        url = f"{target}{path}"
         try:
             async with s.request(
                 method,
@@ -112,15 +122,36 @@ class PolyconnectAPI:
                 PolyconnectError):
             raise
         except aiohttp.ClientConnectorError as e:
-            raise PolyconnectError(
-                f"Cannot reach Polyconnect Bridge add-on at {self._bridge_url}. "
+            raise BridgeConnectionError(
+                f"Cannot reach Polyconnect Bridge add-on at {target}. "
                 "Is the add-on running?"
             ) from e
         except Exception as e:
             raise PolyconnectError(f"Request failed ({method} {path}): {e}") from e
 
     async def _get(self, path: str) -> dict[str, Any]:
-        return await self._request("GET", path)
+        failed_url = self._bridge_url
+        try:
+            return await self._request("GET", path, bridge_url=failed_url)
+        except BridgeConnectionError:
+            if not is_addon_url(self._configured_url):
+                raise
+            bridge = await async_detect_addon(self._configured_url)
+            if not bridge:
+                raise
+            # Only retry safe reads, only after connection failure, and at
+            # most once per alternate address. Never replay a write command.
+            for candidate in bridge.urls:
+                if candidate == failed_url:
+                    continue
+                try:
+                    result = await self._request("GET", path, bridge_url=candidate)
+                except BridgeConnectionError:
+                    continue
+                LOGGER.info("Polyconnect Bridge recovered via %s", candidate)
+                self._bridge_url = candidate
+                return result
+            raise
 
     async def _post(self, path: str, data: dict | None = None) -> dict[str, Any]:
         return await self._request("POST", path, data)
